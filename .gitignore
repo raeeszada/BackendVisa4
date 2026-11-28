@@ -1,0 +1,16 @@
+# python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# secrets
+.env
+.env.*
+.env.example
+
+# database / uploads
+*.db
+*.sqlite
+*.sqlite3
+uploads/
