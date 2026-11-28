@@ -8,7 +8,8 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import DateTime, ForeignKey, String, Text, create_engine, select
+from sqlalchemy import DateTime, ForeignKey, String, Text, create_engine, delete, func, select
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 load_dotenv()
@@ -22,12 +23,29 @@ GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 ORIGINS = {o.strip() for o in os.environ.get("FRONTEND_ORIGIN", "http://localhost:3000").split(",") if o.strip()}
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
 PROD = os.environ.get("ENV", "dev") == "prod"
-DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE / 'visa.db'}")
+PROXY_SECRET = os.environ.get("PROXY_SECRET", "")
+
+
+def db_url(raw: str) -> str:  # Neon/Vercel give postgres:// or postgresql://, SQLAlchemy needs the psycopg driver name
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://"):]
+    if raw.startswith("postgresql://"):
+        raw = "postgresql+psycopg://" + raw[len("postgresql://"):]
+    return raw
+
+
+DB_URL = db_url(os.environ.get("DATABASE_URL", f"sqlite:///{BASE / 'visa.db'}"))
+IS_SQLITE = DB_URL.startswith("sqlite")
+if PROD and IS_SQLITE:
+    raise RuntimeError("ENV=prod needs DATABASE_URL (your Postgres / Neon connection string).")
 ADMIN_MIN, USER_DAYS = 30, 7
 STATUSES = ["Received", "Documents verified", "Processing", "Approved", "Rejected"]
 
 # ---------- database ----------
-engine = create_engine(DB_URL, connect_args={"check_same_thread": False} if DB_URL.startswith("sqlite") else {})
+if IS_SQLITE:
+    engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+else:  # serverless: no long-lived pool (Neon's pooler handles connections)
+    engine = create_engine(DB_URL, poolclass=NullPool, connect_args={"prepare_threshold": None})
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
 
@@ -91,6 +109,13 @@ class Audit(Base):
     action: Mapped[str] = mapped_column(String(60))
     detail: Mapped[str] = mapped_column(String(300))
     ip: Mapped[str] = mapped_column(String(60))
+
+
+class RateHit(Base):  # attempt counters live in the database so they work across serverless instances
+    __tablename__ = "rate_hits"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(120), index=True)
+    at: Mapped[float] = mapped_column(index=True)
 
 
 class AdminAccount(Base):
@@ -164,7 +189,15 @@ def put_cookie(resp: Response, name: str, token: str, minutes: int, strict: bool
     resp.set_cookie(name, token, max_age=minutes * 60, httponly=True, secure=PROD, samesite="strict" if strict else "lax", path="/")
 
 
+def from_proxy(request: Request) -> bool:
+    return bool(PROXY_SECRET) and hmac.compare_digest(request.headers.get("x-proxy-secret", "").encode(), PROXY_SECRET.encode())
+
+
 def client_ip(request: Request) -> str:
+    if from_proxy(request):  # our Next.js server vouches for the visitor's real IP
+        ip = request.headers.get("x-client-ip", "").strip()
+        if ip:
+            return ip[:60]
     if TRUST_PROXY:
         fwd = request.headers.get("x-forwarded-for")
         if fwd:
@@ -172,20 +205,31 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "?"
 
 
-_hits: dict[str, list[float]] = {}
+def hits(s: Session, key: str, secs: int) -> int:
+    return s.scalar(select(func.count()).select_from(RateHit).where(RateHit.key == key, RateHit.at > time.time() - secs)) or 0
 
 
-def recent(key: str, secs: int) -> list[float]:
-    t = time.time()
-    _hits[key] = [x for x in _hits.get(key, []) if t - x < secs]
-    return _hits[key]
+def add_hit(s: Session, key: str):
+    s.execute(delete(RateHit).where(RateHit.at < time.time() - 86400))  # tidy old rows
+    s.add(RateHit(key=key, at=time.time()))
+    s.commit()
 
 
-def throttle(key: str, n: int, secs: int):  # counts every call
-    h = recent(key, secs)
-    if len(h) >= n:
+def clear_hits(s: Session, key: str):
+    s.execute(delete(RateHit).where(RateHit.key == key))
+    s.commit()
+
+
+def clear_all_hits():
+    with SessionLocal() as s:
+        s.execute(delete(RateHit))
+        s.commit()
+
+
+def throttle(s: Session, key: str, n: int, secs: int):  # counts every call
+    if hits(s, key, secs) >= n:
         raise HTTPException(429, "Too many requests. Please wait a little and try again.")
-    h.append(time.time())
+    add_hit(s, key)
 
 
 def audit(s: Session, actor: str, action: str, detail: str, request: Request):
@@ -224,6 +268,9 @@ app = FastAPI(title="VisaPortal API", docs_url=None if PROD else "/docs", redoc_
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
+    path = request.url.path
+    if PROXY_SECRET and path.startswith("/api/") and path != "/api/health" and not from_proxy(request):
+        return JSONResponse({"detail": "Forbidden."}, status_code=403)  # the API only answers through our website
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         origin = request.headers.get("origin")
         if origin and origin not in ORIGINS:
@@ -263,7 +310,7 @@ def start_session(resp: Response, u: User):
 
 @app.post("/api/auth/signup")
 def signup(body: Signup, request: Request, response: Response, s: Session = Depends(db)):
-    throttle("signup:" + client_ip(request), 10, 3600)
+    throttle(s, "signup:" + client_ip(request), 10, 3600)
     email = body.email.lower()
     if s.scalar(select(User).where(User.email == email)):
         raise HTTPException(409, "An account with this email already exists. Please log in.")
@@ -277,12 +324,12 @@ def signup(body: Signup, request: Request, response: Response, s: Session = Depe
 @app.post("/api/auth/login")
 def login(body: Login, request: Request, response: Response, s: Session = Depends(db)):
     key = "login:" + client_ip(request)
-    if len(recent(key, 900)) >= 10:
+    if hits(s, key, 900) >= 10:
         raise HTTPException(429, "Too many attempts. Try again in 15 minutes.")
     u = s.scalar(select(User).where(User.email == body.email.lower()))
     ok = check_pw(body.password, u.password_hash if u and u.password_hash else DUMMY)
     if not (u and u.password_hash and ok):
-        _hits[key].append(time.time())
+        add_hit(s, key)
         raise HTTPException(401, "Invalid email or password.")
     start_session(response, u)
     return {"user": user_out(u)}
@@ -292,7 +339,7 @@ def login(body: Login, request: Request, response: Response, s: Session = Depend
 async def google_login(body: GoogleIn, request: Request, response: Response, s: Session = Depends(db)):
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(503, "Google sign-in is not set up on the server.")
-    throttle("google:" + client_ip(request), 20, 900)
+    throttle(s, "google:" + client_ip(request), 20, 900)
     try:
         async with httpx.AsyncClient(timeout=8) as c:
             ti = await c.get("https://oauth2.googleapis.com/tokeninfo", params={"access_token": body.access_token})
@@ -341,7 +388,7 @@ async def create_application(
     fee: int = Form(..., ge=0, le=100000), arrival: str = Form(...),
     user: Optional[User] = Depends(current_user), s: Session = Depends(db),
 ):
-    throttle("apply:" + client_ip(request), 10, 3600)
+    throttle(s, "apply:" + client_ip(request), 10, 3600)
     email = email.strip().lower()
     passport_no = passport_no.strip().upper()
     if not EMAIL_RX.match(email):
@@ -374,7 +421,7 @@ async def create_application(
 
 @app.get("/api/track")
 def track(request: Request, ref: str, email: str, s: Session = Depends(db)):
-    throttle("track:" + client_ip(request), 15, 60)
+    throttle(s, "track:" + client_ip(request), 15, 60)
     a = s.scalar(select(Application).where(Application.ref == ref.strip().upper()))
     if not a or not hmac.compare_digest(a.email.encode(), email.strip().lower().encode()):
         raise HTTPException(404, "No application found for this reference and email.")
@@ -397,7 +444,7 @@ class ContactIn(BaseModel):
 
 @app.post("/api/contact")
 def contact(body: ContactIn, request: Request, s: Session = Depends(db)):
-    throttle("contact:" + client_ip(request), 5, 3600)
+    throttle(s, "contact:" + client_ip(request), 5, 3600)
     s.add(Message(name=body.name.strip(), email=body.email.lower(), body=body.message.strip()))
     s.commit()
     return {"ok": True}
@@ -415,16 +462,16 @@ def admin_login(body: AdminLogin, request: Request, response: Response, s: Sessi
     if not row:
         raise HTTPException(503, "Admin is not configured on the server.")
     key = "admin:" + client_ip(request)
-    if len(recent(key, 900)) >= 5:
+    if hits(s, key, 900) >= 5:
         raise HTTPException(429, "Too many attempts. Try again in 15 minutes.")
     email_ok = hmac.compare_digest(body.email.strip().lower().encode(), row.email.encode())
     pass_ok = check_pw(body.password, row.password_hash)  # always evaluated
     if not (email_ok and pass_ok):
-        _hits[key].append(time.time())
+        add_hit(s, key)
         audit(s, "-", "admin_login_failed", body.email.strip()[:100], request)
         time.sleep(0.7)
         raise HTTPException(401, "Invalid email or password.")
-    _hits.pop(key, None)
+    clear_hits(s, key)
     put_cookie(response, "vp_admin", make_jwt(f"{row.email}|{row.version}", "admin", ADMIN_MIN), ADMIN_MIN, True)
     audit(s, row.email, "admin_login", "", request)
     return {"ok": True}
@@ -450,11 +497,11 @@ class AdminAccountIn(BaseModel):
 @app.patch("/api/admin/account")
 def admin_change_account(body: AdminAccountIn, request: Request, response: Response, s: Session = Depends(db), admin: str = Depends(require_admin)):
     key = "admin-acct:" + client_ip(request)
-    if len(recent(key, 900)) >= 5:
+    if hits(s, key, 900) >= 5:
         raise HTTPException(429, "Too many attempts. Try again in 15 minutes.")
     row = s.get(AdminAccount, 1)
     if not check_pw(body.current_password, row.password_hash):
-        _hits[key].append(time.time())
+        add_hit(s, key)
         audit(s, admin, "admin_account_denied", "wrong current password", request)
         raise HTTPException(403, "Current password is incorrect.")
     changes = []
