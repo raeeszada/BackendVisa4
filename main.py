@@ -20,7 +20,7 @@ if len(JWT_SECRET) < 32:
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 ADMIN_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "").strip().encode()
 GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
-ORIGINS = {o.strip() for o in os.environ.get("FRONTEND_ORIGIN", "http://localhost:3000").split(",") if o.strip()}
+ORIGINS = {o.strip() for o in os.environ.get("FRONTEND_ORIGIN", "https://frontend-visa41.vercel.app/").split(",") if o.strip()}
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
 PROD = os.environ.get("ENV", "dev") == "prod"
 PROXY_SECRET = os.environ.get("PROXY_SECRET", "")
