@@ -632,7 +632,6 @@ def admin_status(ref: str, body: StatusIn, request: Request, admin: str = Depend
 @app.get("/api/admin/messages")
 def admin_messages(_: str = Depends(require_admin), s: Session = Depends(db)):
     return [{"id": m.id, "name": m.name, "email": m.email, "message": m.body, "createdAt": iso(m.created_at)} for m in s.scalars(select(Message).order_by(Message.created_at.desc()).limit(200)).all()]
-<<<<<<< HEAD
 
 
 @app.get("/api/admin/eligibility")
@@ -640,5 +639,3 @@ def admin_eligibility(_: str = Depends(require_admin), s: Session = Depends(db))
     rows = s.scalars(select(Eligibility).order_by(Eligibility.created_at.desc()).limit(500)).all()
     return [{"id": r.id, "name": r.name, "phone": r.phone, "destination": r.destination, "score": r.score, "band": r.band,
              "mode": r.mode, "answers": json.loads(r.answers), "createdAt": iso(r.created_at)} for r in rows]
-=======
->>>>>>> 72981e22beddc7dc20a108dc5fa104013ae1aabf
