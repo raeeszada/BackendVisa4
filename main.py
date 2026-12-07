@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, os, re, secrets, time
+import base64, hashlib, hmac, json, os, re, secrets, time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -125,6 +125,19 @@ class AdminAccount(Base):
     password_hash: Mapped[str] = mapped_column(String(100))
     version: Mapped[int] = mapped_column(default=1)  # goes up on every change, which logs out older admin sessions
     seed_key: Mapped[str] = mapped_column(String(400))
+
+
+class Eligibility(Base):  # leads from the eligibility check, so the team can contact them
+    __tablename__ = "eligibility"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    phone: Mapped[str] = mapped_column(String(30))
+    mode: Mapped[str] = mapped_column(String(10))
+    destination: Mapped[str] = mapped_column(String(80))
+    score: Mapped[int] = mapped_column()
+    band: Mapped[str] = mapped_column(String(20))
+    answers: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 Base.metadata.create_all(engine)
@@ -450,6 +463,62 @@ def contact(body: ContactIn, request: Request, s: Session = Depends(db)):
     return {"ok": True}
 
 
+# ---------- eligibility check ----------
+POINTS = {
+    "passport": {"gt12": 10, "6to12": 2, "lt6": -20},
+    "history": {"none": -5, "some": 5, "strong": 12},
+    "refusals": {"none": 8, "once": -10, "multiple": -22},
+    "work": {"employed": 8, "business": 6, "student": 0, "other": -8},
+    "income": {"low": -8, "mid": 2, "high": 8, "vhigh": 12},
+    "funds": {"yes": 10, "no": -12},
+    "timing": {"soon": -3, "mid": 0, "later": 0, "unsure": 0},
+    "purpose": {"tourism": 2, "business": 2, "study": 0, "work": -3, "family": 3},
+}
+
+
+def score_eligibility(a: dict) -> dict:
+    score = 50 + sum(m.get(a.get(k, ""), 0) for k, m in POINTS.items())
+    score = max(5, min(98, score))
+    band = "Strong" if score >= 70 else "Moderate" if score >= 45 else "Needs work"
+    tips = []
+    if a.get("passport") == "lt6":
+        tips.append("Renew your passport first. Most countries need at least 6 months of validity.")
+    if a.get("passport") == "6to12":
+        tips.append("Check the passport validity rule for your destination, some need more than 6 months.")
+    if a.get("refusals") in ("once", "multiple"):
+        tips.append("Prepare a clear explanation for your earlier refusal and fix the reasons behind it.")
+    if a.get("funds") == "no":
+        tips.append("Collect the last six months of bank statements before applying.")
+    if a.get("income") == "low":
+        tips.append("Show extra proof of funds or a sponsor to support your application.")
+    if a.get("history") == "none":
+        tips.append("As a first-time applicant, keep a clear itinerary and strong ties to your home country.")
+    if a.get("work") == "other":
+        tips.append("Show strong ties to your home country, such as family or property.")
+    if not tips:
+        tips.append("Your profile looks good. Keep your documents ready and apply early.")
+    return {"score": score, "band": band, "tips": tips[:4]}
+
+
+class EligibilityIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    phone: str = Field(pattern=r"^\+?[0-9 ()-]{7,20}$")
+    mode: str = Field(default="chat", pattern="^(chat|voice)$")
+    answers: dict[str, str]
+
+
+@app.post("/api/eligibility")
+def eligibility(body: EligibilityIn, request: Request, s: Session = Depends(db)):
+    throttle(s, "elig:" + client_ip(request), 10, 3600)
+    if len(body.answers) > 15 or any(len(v) > 100 for v in body.answers.values()):
+        raise HTTPException(422, "Invalid answers.")
+    result = score_eligibility(body.answers)
+    s.add(Eligibility(name=body.name.strip(), phone=body.phone.strip(), mode=body.mode, destination=body.answers.get("destination", "")[:80],
+                      score=result["score"], band=result["band"], answers=json.dumps(body.answers)))
+    s.commit()
+    return result
+
+
 # ---------- admin (single admin from .env) ----------
 class AdminLogin(BaseModel):
     email: str = Field(max_length=254)
@@ -563,3 +632,10 @@ def admin_status(ref: str, body: StatusIn, request: Request, admin: str = Depend
 @app.get("/api/admin/messages")
 def admin_messages(_: str = Depends(require_admin), s: Session = Depends(db)):
     return [{"id": m.id, "name": m.name, "email": m.email, "message": m.body, "createdAt": iso(m.created_at)} for m in s.scalars(select(Message).order_by(Message.created_at.desc()).limit(200)).all()]
+
+
+@app.get("/api/admin/eligibility")
+def admin_eligibility(_: str = Depends(require_admin), s: Session = Depends(db)):
+    rows = s.scalars(select(Eligibility).order_by(Eligibility.created_at.desc()).limit(500)).all()
+    return [{"id": r.id, "name": r.name, "phone": r.phone, "destination": r.destination, "score": r.score, "band": r.band,
+             "mode": r.mode, "answers": json.loads(r.answers), "createdAt": iso(r.created_at)} for r in rows]
